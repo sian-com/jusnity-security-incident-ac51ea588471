@@ -1,0 +1,36 @@
+name: jusnity-lab-d212-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: edge_lab
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d edge_lab"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: ./app
+    environment:
+      DATABASE_URL: postgresql://edge_app:edge_app_demo_pass@db:5432/edge_lab
+    depends_on:
+      db:
+        condition: service_healthy
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+    ports:
+      # WAN 側（インターネット相当の入口。演習では 127.0.0.1 に限定）
+      - "127.0.0.1:${LAB_PORT:-24880}:8080"
+      # 管理LAN 側（保守担当者の入口）
+      - "127.0.0.1:${LAB_ADMIN_PORT:-24881}:8081"
