@@ -1,4 +1,4 @@
-name: jusnity-lab-d212-main
+name: jusnity-lab-d212-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d edge_lab"]
       interval: 2s
@@ -22,6 +24,11 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -30,7 +37,15 @@ services:
     depends_on:
       - api
     ports:
-      # WAN 側（インターネット相当の入口。演習では 127.0.0.1 に限定）
+      # WAN 側（インターネット相当の入口。/vpn/ と /ready だけを中継）
       - "127.0.0.1:${LAB_PORT:-24880}:8080"
-      # 管理LAN 側（保守担当者の入口）
+      # 管理LAN 側（保守担当者の入口。/mgmt/ はここだけ）
       - "127.0.0.1:${LAB_ADMIN_PORT:-24881}:8081"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  # [層2/層4] DB はゲートウェイから見えない内部ネットワークに置く
+  backend:
+    internal: true

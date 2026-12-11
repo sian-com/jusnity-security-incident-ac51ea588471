@@ -1,12 +1,13 @@
 """教材用の境界セキュリティ機器（ファイアウォール/SSL-VPN 機器）を模した管理API。
 
-- WAN 側（インターネット相当）には SSL-VPN ポータル `/vpn/` を出す
+- WAN 側（インターネット相当）には SSL-VPN ポータル `/vpn/` だけを出す（中継の制限は gateway 側）
 - 管理LAN 側には管理API `/mgmt/` を出す
 - 管理者アカウントは edge.edge_admins に保存する（トークンは SHA-256 のみ保存）
 
-このファイルは `main` ブランチ（脆弱構成）です。実在の製品・脆弱性を再現したものではありません。
+このファイルは `solution` ブランチ（多層修正済み）です。実在の製品・脆弱性を再現したものではありません。
 """
 import hashlib
+import logging
 import os
 import re
 from typing import Literal, Optional
@@ -19,22 +20,26 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 SERVICE = "jusnity-edge-appliance-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 
-# 保守ベンダーとの設定同期に使っていた旧API。
-# 「連携元で認証済み」という前提で管理APIの認証チェックから除外している（脆弱性）。
-AUTH_EXEMPT_PREFIXES = ("/mgmt/api/legacy/",)
-
+# [層1] 認証を免除する管理APIは置かない。保守連携用の旧API（legacy/admin-sync）は削除した。
 USERNAME_RE = re.compile(r"^[a-z0-9_]{3,32}$")
 
-app = FastAPI(title="Lab Edge Appliance Demo")
+logger = logging.getLogger("lab_edge")
+app = FastAPI(title="Lab Edge Appliance Demo", docs_url=None, redoc_url=None, openapi_url=None)
 
 
 class AdminCreate(BaseModel):
     username: str = Field(min_length=3, max_length=32)
-    profile: Literal["super_admin", "read_only"] = "super_admin"
+    profile: Literal["super_admin", "read_only"] = "read_only"
     api_token: str = Field(min_length=16, max_length=128)
+
+
+@app.exception_handler(psycopg.Error)
+async def handle_db_error(_request: Request, exc: psycopg.Error):
+    logger.error("database error: sqlstate=%s", getattr(exc, "sqlstate", "unknown"))
+    return JSONResponse(status_code=500, content={"detail": "internal_server_error"})
 
 
 def get_conn():
@@ -43,6 +48,15 @@ def get_conn():
 
 def sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def record_audit(actor_admin: Optional[str], action: str, target_ref: str, decision: str) -> None:
+    """[層3] 管理操作の許可・拒否を追記する。トークン・パスワード・リクエスト本文は書かない。"""
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO edge.mgmt_audit_events (actor_admin, action, target_ref, decision) VALUES (%s, %s, %s, %s)",
+            (actor_admin, action, target_ref[:160], decision),
+        )
 
 
 def authenticate_admin(authorization: Optional[str]) -> Optional[dict]:
@@ -61,27 +75,24 @@ def authenticate_admin(authorization: Optional[str]) -> Optional[dict]:
 
 @app.middleware("http")
 async def mgmt_auth(request: Request, call_next):
+    # [層1] /mgmt/ 配下は例外なく管理者認証を必須にする（大文字小文字の表記ゆれも管理面として扱う）
     path = request.url.path
-    if path.startswith("/mgmt/") and not path.startswith(AUTH_EXEMPT_PREFIXES):
+    if path.lower().startswith("/mgmt"):
         admin = await run_in_threadpool(authenticate_admin, request.headers.get("authorization"))
         if admin is None:
-            return JSONResponse(status_code=401, content={"detail": "authentication_required"})
-        request.state.admin = admin
-    return await call_next(request)
-
-
-def insert_admin(body: AdminCreate, created_via: str) -> JSONResponse:
-    if not USERNAME_RE.match(body.username):
-        return JSONResponse(status_code=422, content={"detail": "invalid_username"})
-    try:
-        with get_conn() as conn, conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO edge.edge_admins (username, profile, token_sha256, created_via) VALUES (%s, %s, %s, %s)",
-                (body.username, body.profile, sha256_hex(body.api_token), created_via),
+            await run_in_threadpool(
+                record_audit, None, "mgmt_request", f"{request.method} {path}", "denied_unauthenticated"
             )
-    except psycopg.errors.UniqueViolation:
-        return JSONResponse(status_code=409, content={"detail": "username_exists"})
-    return JSONResponse(status_code=201, content={"created": body.username, "profile": body.profile})
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "authentication_required"},
+                headers={"Cache-Control": "no-store"},
+            )
+        request.state.admin = admin
+    response = await call_next(request)
+    if path.lower().startswith("/mgmt"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.get("/ready")
@@ -99,21 +110,32 @@ def vpn_portal():
 
 @app.get("/mgmt/api/admins")
 def list_admins(request: Request):
+    admin = request.state.admin
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("SELECT username, profile, created_via FROM edge.edge_admins ORDER BY admin_id")
         rows = cur.fetchall()
+    record_audit(admin["username"], "admin_list", "admins", "allowed")
     return {"admins": rows}
 
 
 @app.post("/mgmt/api/admins")
 def create_admin(request: Request, body: AdminCreate):
     admin = request.state.admin
+    target = f"admin:{body.username}"
     if admin["profile"] != "super_admin":
+        record_audit(admin["username"], "admin_create", target, "denied_forbidden")
         return JSONResponse(status_code=403, content={"detail": "super_admin_required"})
-    return insert_admin(body, "mgmt_api")
-
-
-@app.post("/mgmt/api/legacy/admin-sync")
-def legacy_admin_sync(body: AdminCreate):
-    # 保守連携の旧API：呼び出し元の確認をせず、そのまま管理者アカウントを作成する
-    return insert_admin(body, "legacy_sync")
+    if not USERNAME_RE.match(body.username):
+        record_audit(admin["username"], "admin_create", "admin:<invalid>", "denied_invalid")
+        return JSONResponse(status_code=422, content={"detail": "invalid_username"})
+    try:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO edge.edge_admins (username, profile, token_sha256, created_via) VALUES (%s, %s, %s, %s)",
+                (body.username, body.profile, sha256_hex(body.api_token), "mgmt_api"),
+            )
+    except psycopg.errors.UniqueViolation:
+        record_audit(admin["username"], "admin_create", target, "denied_conflict")
+        return JSONResponse(status_code=409, content={"detail": "username_exists"})
+    record_audit(admin["username"], "admin_create", target, "allowed")
+    return JSONResponse(status_code=201, content={"created": body.username, "profile": body.profile})
