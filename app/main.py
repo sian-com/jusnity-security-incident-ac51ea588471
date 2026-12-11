@@ -1,6 +1,6 @@
 """教材用の境界セキュリティ機器（ファイアウォール/SSL-VPN 機器）を模した管理API。
 
-- WAN 側（インターネット相当）には SSL-VPN ポータル `/vpn/` だけを出す（中継の制限は gateway 側）
+- WAN 側（インターネット相当）には SSL-VPN ポータル `/vpn/` だけを出す（gateway の許可リストに加え、アプリでも `X-Lab-Plane` を検証）
 - 管理LAN 側には管理API `/mgmt/` を出す
 - 管理者アカウントは edge.edge_admins に保存する（トークンは SHA-256 のみ保存）
 
@@ -75,9 +75,18 @@ def authenticate_admin(authorization: Optional[str]) -> Optional[dict]:
 
 @app.middleware("http")
 async def mgmt_auth(request: Request, call_next):
-    # [層1] /mgmt/ 配下は例外なく管理者認証を必須にする（大文字小文字の表記ゆれも管理面として扱う）
+    # [層1/層2] /mgmt/ 配下は管理LANプレーン（X-Lab-Plane: admin）かつ管理者認証を必須にする
     path = request.url.path
     if path.lower().startswith("/mgmt"):
+        if request.headers.get("x-lab-plane") != "admin":
+            await run_in_threadpool(
+                record_audit, None, "mgmt_request", f"{request.method} {path}", "denied_wrong_plane"
+            )
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "management_plane_required"},
+                headers={"Cache-Control": "no-store"},
+            )
         admin = await run_in_threadpool(authenticate_admin, request.headers.get("authorization"))
         if admin is None:
             await run_in_threadpool(
@@ -91,6 +100,12 @@ async def mgmt_auth(request: Request, call_next):
         request.state.admin = admin
     response = await call_next(request)
     if path.lower().startswith("/mgmt"):
+        if not getattr(request.state, "audited", False) and response.status_code < 500:
+            actor = request.state.admin["username"]
+            decision = f"denied_http_{response.status_code}" if response.status_code >= 400 else "allowed"
+            await run_in_threadpool(
+                record_audit, actor, "mgmt_request", f"{request.method} {path}", decision
+            )
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -115,6 +130,7 @@ def list_admins(request: Request):
         cur.execute("SELECT username, profile, created_via FROM edge.edge_admins ORDER BY admin_id")
         rows = cur.fetchall()
     record_audit(admin["username"], "admin_list", "admins", "allowed")
+    request.state.audited = True
     return {"admins": rows}
 
 
@@ -124,9 +140,11 @@ def create_admin(request: Request, body: AdminCreate):
     target = f"admin:{body.username}"
     if admin["profile"] != "super_admin":
         record_audit(admin["username"], "admin_create", target, "denied_forbidden")
+        request.state.audited = True
         return JSONResponse(status_code=403, content={"detail": "super_admin_required"})
     if not USERNAME_RE.match(body.username):
         record_audit(admin["username"], "admin_create", "admin:<invalid>", "denied_invalid")
+        request.state.audited = True
         return JSONResponse(status_code=422, content={"detail": "invalid_username"})
     try:
         with get_conn() as conn, conn.cursor() as cur:
@@ -136,6 +154,8 @@ def create_admin(request: Request, body: AdminCreate):
             )
     except psycopg.errors.UniqueViolation:
         record_audit(admin["username"], "admin_create", target, "denied_conflict")
+        request.state.audited = True
         return JSONResponse(status_code=409, content={"detail": "username_exists"})
     record_audit(admin["username"], "admin_create", target, "allowed")
+    request.state.audited = True
     return JSONResponse(status_code=201, content={"created": body.username, "profile": body.profile})

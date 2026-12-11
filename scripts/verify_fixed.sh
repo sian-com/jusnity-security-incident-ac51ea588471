@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # solution ブランチ（多層修正済み）で、4層の修正と正常系をそれぞれ独立に検査する。
 # どれか1層の修正を戻すと、その層の検査で終了コード 1 になる。
+# 注意：エラー JSON 本文や監査形式・非 root PID 1・列単位権限などは solution ブランチ固有の実装仕様に即した検査です。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
